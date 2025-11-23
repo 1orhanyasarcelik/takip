@@ -1,0 +1,745 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, 
+  signInWithEmailAndPassword,
+  onAuthStateChanged, 
+  signOut,
+  User
+} from 'firebase/auth';
+import { 
+  getFirestore, 
+  collection, 
+  doc, 
+  setDoc, 
+  onSnapshot, 
+  updateDoc,
+  arrayUnion,
+  deleteDoc,
+  getDoc,
+  writeBatch
+} from 'firebase/firestore';
+import { 
+  LayoutDashboard, CalendarDays, Warehouse, MapPin, Plus, Search, AlertTriangle, 
+  X, ChevronLeft, ChevronRight, History, Edit3, ArrowRightLeft, Truck, LogIn, 
+  Box, RefreshCw, TrendingUp, Wallet, ClipboardList, CheckCircle, Clock, Eye, 
+  StickyNote, Lock, Database, FileSpreadsheet, Loader2, Users, Shield, LogOut, 
+  Printer, Trash2, ShoppingBag, Banknote 
+} from 'lucide-react';
+
+// --- 1. FIREBASE AYARLARI ---
+// BURAYA FIREBASE KONSOLUNDAN ALDIĞINIZ KODU YAPIŞTIRIN
+const firebaseConfig = {
+  apiKey: "AIzaSyB6Wd3szXoz6pnbpVga3lxEFHYNcGw3HGU",
+  authDomain: "celikortakip.firebaseapp.com",
+  projectId: "celikortakip",
+  storageBucket: "celikortakip.firebasestorage.app",
+  messagingSenderId: "348076099930",
+  appId: "1:348076099930:web:971823f6584018f28b4b63",
+  measurementId: "G-SXZYMNLGWG"
+};
+const firebaseConfig = JSON.parse(__firebase_config); 
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+const DATA_COLLECTION = 'company_data'; 
+const COMPANY_ID = 'celikor_main';
+const DOMAIN_SUFFIX = '@celikor.app'; // Kullanıcı adı ile giriş için sanal domain
+
+// --- TİPLER ---
+type ContainerStatus = 'UNKNOWN' | 'RENTED' | 'FREE_GEBZE' | 'FREE_CATALCA' | 'SOLD';
+type UserRole = 'ADMIN' | 'STAFF';
+
+interface AppUser {
+  username: string;
+  role: UserRole;
+  permissions: {
+    canEditInventory: boolean;
+    canEditRentals: boolean;
+    canViewFinancials: boolean;
+    canManageUsers: boolean;
+  };
+}
+
+interface Container {
+  id: string;
+  name: string;
+  type: string;
+  productionYear: string;
+  color: string;
+  notes: string;
+  status: ContainerStatus;
+  ktfStatus: string;
+  ktfDate: string;
+  ktfAgent: string;
+  ktfRegNo: string;
+  inspectionDate: string;
+  
+  purchasePrice: number;
+  purchaseCurrency: string;
+  purchaseDate: string;
+  purchaseSource: string;
+  initialExpense: number;
+  
+  dailyRate: number;
+  currency: string;
+  vatRate: number;
+  
+  salePrice?: number;
+  saleCurrency?: string;
+  soldTo?: string;
+  saleDate?: string;
+
+  locationDetails: { dateArrived: string; broughtBy: string; };
+  historyLogs: any[];
+  maintenanceHistory: any[];
+}
+
+// --- HELPER ---
+const getToday = () => new Date().toISOString().split('T')[0];
+const formatDate = (d: string) => d ? new Date(d).toLocaleDateString('tr-TR') : '-';
+const getDaysInMonth = (y: number, m: number) => new Date(y, m + 1, 0).getDate();
+
+export default function App() {
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [appUser, setAppUser] = useState<AppUser | null>(null);
+  
+  const [containers, setContainers] = useState<Container[]>([]);
+  const [usersList, setUsersList] = useState<AppUser[]>([]);
+  
+  const [activeTab, setActiveTab] = useState('inventory');
+  const [loading, setLoading] = useState(true);
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedDate, setSelectedDate] = useState(new Date());
+
+  const [modals, setModals] = useState({ add: false, edit: false, action: false, detail: false, user: false, sale: false });
+  const [selectedContainer, setSelectedContainer] = useState<Container | null>(null);
+  const [actionTab, setActionTab] = useState('RENT');
+  const [ktfFormStatus, setKtfFormStatus] = useState('DATE');
+
+  // --- INITIALIZATION ---
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        setFirebaseUser(user);
+        // Kullanıcı adını mailden al
+        const username = user.email?.split('@')[0] || 'admin';
+        try {
+            const userDoc = await getDoc(doc(db, DATA_COLLECTION, COMPANY_ID, 'users', username));
+            if (userDoc.exists()) {
+              setAppUser(userDoc.data() as AppUser);
+            } else {
+               // İlk kurulum veya veritabanında olmayan kullanıcı için varsayılan yetki
+               const defaultUser: AppUser = {
+                 username: username,
+                 role: 'ADMIN',
+                 permissions: { canEditInventory: true, canEditRentals: true, canViewFinancials: true, canManageUsers: true }
+               };
+               setAppUser(defaultUser);
+               setDoc(doc(db, DATA_COLLECTION, COMPANY_ID, 'users', username), defaultUser);
+            }
+        } catch (e) {
+            console.error("User fetch error", e);
+        }
+      } else {
+        setFirebaseUser(null);
+        setAppUser(null);
+      }
+      setLoading(false);
+    });
+    return () => unsubAuth();
+  }, []);
+
+  // --- DATA SYNC ---
+  useEffect(() => {
+    if (!firebaseUser) return;
+
+    const unsubContainers = onSnapshot(collection(db, DATA_COLLECTION, COMPANY_ID, 'containers'), (snapshot) => {
+      const data = snapshot.docs.map(d => d.data() as Container);
+      setContainers(data);
+    });
+
+    let unsubUsers = () => {};
+    // Admin panelindeki liste için
+    if (appUser?.role === 'ADMIN') {
+        unsubUsers = onSnapshot(collection(db, DATA_COLLECTION, COMPANY_ID, 'users'), (snapshot) => {
+          const data = snapshot.docs.map(d => d.data() as AppUser);
+          setUsersList(data);
+        });
+    }
+
+    return () => { unsubContainers(); unsubUsers(); };
+  }, [firebaseUser, appUser]);
+
+  // --- ACTIONS ---
+  
+  const handleSaveContainer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const fd = new FormData(e.target as HTMLFormElement);
+    const name = (fd.get('name') as string).toUpperCase();
+    
+    if (!/^[A-Z]{4}\d{7}$/.test(name)) return alert("Format: 4 Harf 7 Rakam (Örn: MSCU1234567)");
+
+    const newContainer: Container = {
+      id: name, name, 
+      type: fd.get('type') as string, 
+      productionYear: fd.get('productionYear') as string,
+      color: fd.get('color') as string,
+      notes: fd.get('notes') as string,
+      status: 'FREE_GEBZE',
+      
+      // KTF
+      ktfStatus: ktfFormStatus,
+      ktfDate: ktfFormStatus === 'DATE' ? (fd.get('ktfDate') as string) : '',
+      ktfAgent: fd.get('ktfAgent') as string,
+      ktfRegNo: fd.get('ktfRegNo') as string,
+      
+      inspectionDate: fd.get('inspectionDate') as string,
+      
+      // Finans - Alış
+      purchasePrice: Number(fd.get('purchasePrice')), 
+      purchaseCurrency: fd.get('purchaseCurrency') as string, 
+      purchaseDate: fd.get('purchaseDate') as string, 
+      purchaseSource: fd.get('purchaseSource') as string,
+      initialExpense: 0,
+      
+      dailyRate: 0, currency: 'USD', vatRate: 20,
+      locationDetails: { dateArrived: getToday(), broughtBy: 'Yeni Giriş' },
+      historyLogs: [{ date: new Date().toISOString(), type: 'CREATED', description: 'Oluşturuldu', user: appUser?.username }],
+      maintenanceHistory: []
+    };
+
+    await setDoc(doc(db, DATA_COLLECTION, COMPANY_ID, 'containers', name), newContainer);
+    setModals({ ...modals, add: false });
+  };
+
+  const handleAction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedContainer) return;
+    const fd = new FormData(e.target as HTMLFormElement);
+    const type = fd.get('actionType') as string;
+    const date = fd.get('actionDate') as string;
+    
+    let updateData: any = {};
+    let logDesc = "";
+    let logType = "";
+
+    if (type === 'RENT_OUT') {
+       updateData = {
+         status: 'RENTED',
+         dailyRate: Number(fd.get('dailyRate')),
+         currency: fd.get('currency'),
+         vatRate: Number(fd.get('vatRate')),
+         locationDetails: { dateArrived: date, broughtBy: fd.get('customer') }
+       };
+       logType = 'RENTAL'; logDesc = `Kiralandı: ${fd.get('customer')}`;
+    } else if (type === 'RETURN') {
+       updateData = {
+         status: fd.get('targetDepot') === 'GEBZE' ? 'FREE_GEBZE' : 'FREE_CATALCA',
+         locationDetails: { dateArrived: date, broughtBy: 'İade' },
+         ktfStatus: ktfFormStatus,
+         ktfDate: ktfFormStatus === 'DATE' ? fd.get('ktfDate') : '',
+         ktfAgent: fd.get('ktfAgent') 
+       };
+       logType = 'RETURN'; logDesc = `İade: ${fd.get('targetDepot')}`;
+    } else if (type === 'TRANSFER') {
+       updateData = {
+         status: fd.get('targetDepot') === 'GEBZE' ? 'FREE_GEBZE' : 'FREE_CATALCA',
+         locationDetails: { dateArrived: date, broughtBy: 'Transfer' }
+       };
+       logType = 'TRANSFER'; logDesc = `Transfer: ${fd.get('targetDepot')}`;
+    }
+
+    const ref = doc(db, DATA_COLLECTION, COMPANY_ID, 'containers', selectedContainer.id);
+    await updateDoc(ref, updateData);
+    await updateDoc(ref, { historyLogs: arrayUnion({ date, type: logType, description: logDesc, user: appUser?.username }) });
+    
+    setModals({ ...modals, action: false });
+  };
+
+  const handleSale = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedContainer) return;
+    const fd = new FormData(e.target as HTMLFormElement);
+    
+    const ref = doc(db, DATA_COLLECTION, COMPANY_ID, 'containers', selectedContainer.id);
+    await updateDoc(ref, {
+       status: 'SOLD',
+       soldTo: fd.get('buyer'),
+       salePrice: Number(fd.get('salePrice')),
+       saleCurrency: fd.get('saleCurrency'),
+       saleDate: fd.get('saleDate'),
+       historyLogs: arrayUnion({ date: fd.get('saleDate'), type: 'SALE', description: `Satıldı: ${fd.get('buyer')}`, user: appUser?.username })
+    });
+    setModals({ ...modals, sale: false, detail: false });
+  };
+
+  const handleDelete = async () => {
+    if (!selectedContainer || !confirm("Silmek istediğinize emin misiniz?")) return;
+    await deleteDoc(doc(db, DATA_COLLECTION, COMPANY_ID, 'containers', selectedContainer.id));
+    setModals({ ...modals, detail: false });
+  };
+
+  // --- USER MANAGEMENT (ADMIN) ---
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const fd = new FormData(e.target as HTMLFormElement);
+    const username = fd.get('username') as string;
+    
+    // 1. Veritabanına Kullanıcı Yetkilerini Kaydet
+    const newUser: AppUser = {
+        username: username,
+        role: fd.get('role') as UserRole,
+        permissions: {
+            canEditInventory: fd.get('perm_inventory') === 'on',
+            canEditRentals: fd.get('perm_rentals') === 'on',
+            canViewFinancials: fd.get('perm_financials') === 'on',
+            canManageUsers: false
+        }
+    };
+    
+    if (newUser.role === 'ADMIN') newUser.permissions.canManageUsers = true;
+
+    try {
+        await setDoc(doc(db, DATA_COLLECTION, COMPANY_ID, 'users', username), newUser);
+        alert(`Kullanıcı "${username}" sisteme tanımlandı.\n\nÖNEMLİ: Bu kullanıcının giriş yapabilmesi için Firebase Authentication menüsünden "${username}${DOMAIN_SUFFIX}" adresiyle bir kullanıcı oluşturmalısınız.`);
+        setModals({ ...modals, user: false });
+    } catch (error) {
+        alert("Kullanıcı eklenirken hata oluştu!");
+    }
+  };
+
+  // --- EXPORT ---
+  const exportToCSV = () => {
+    const daysInMonth = getDaysInMonth(selectedDate.getFullYear(), selectedDate.getMonth());
+    let csvContent = "\uFEFF"; 
+    csvContent += "Konteyner;Tip;Durum;Fiyat\n";
+
+    containers.filter(c => c.status !== 'SOLD').forEach(c => {
+       csvContent += `${c.name};${c.type};${c.status};${c.dailyRate} ${c.currency}\n`;
+    });
+
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.setAttribute("href", url);
+    link.setAttribute("download", `Rapor_${selectedDate.toISOString().slice(0,7)}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  // --- LOGIN ---
+  const [usernameInput, setUsernameInput] = useState('');
+  const [pass, setPass] = useState('');
+  
+  const doLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const email = `${usernameInput}${DOMAIN_SUFFIX}`; 
+    try {
+      await signInWithEmailAndPassword(auth, email, pass);
+    } catch (err) {
+      alert("Giriş başarısız. Kullanıcı adı veya şifre hatalı.");
+    }
+  };
+
+  if (loading) return <div className="h-screen flex items-center justify-center"><Loader2 className="animate-spin text-orange-600"/></div>;
+
+  if (!firebaseUser) {
+    return (
+      <div className="min-h-screen bg-gradient-to-br from-slate-100 to-slate-200 flex items-center justify-center p-4">
+        <form onSubmit={doLogin} className="bg-white p-10 rounded-3xl shadow-2xl w-full max-w-sm border border-slate-100">
+           <div className="text-center mb-8">
+              <div className="inline-block p-4 bg-orange-50 rounded-2xl mb-4 shadow-sm"><Truck className="text-orange-600" size={40}/></div>
+              <h1 className="text-2xl font-black text-slate-800 tracking-tight">ÇELİKOR</h1>
+              <p className="text-xs text-orange-500 font-bold tracking-widest uppercase mt-1">Konteyner Takip Sistemi</p>
+           </div>
+           <div className="space-y-4">
+             <div><label className="block text-xs font-bold text-slate-400 uppercase mb-1 ml-1">Kullanıcı Adı</label><input className="w-full border border-slate-200 bg-slate-50 p-4 rounded-xl text-slate-800 focus:ring-2 focus:ring-orange-500 outline-none" type="text" placeholder="admin" value={usernameInput} onChange={e=>setUsernameInput(e.target.value)} required /></div>
+             <div><label className="block text-xs font-bold text-slate-400 uppercase mb-1 ml-1">Şifre</label><input className="w-full border border-slate-200 bg-slate-50 p-4 rounded-xl text-slate-800 focus:ring-2 focus:ring-orange-500 outline-none" type="password" placeholder="••••••" value={pass} onChange={e=>setPass(e.target.value)} required /></div>
+             <button className="w-full bg-gradient-to-r from-orange-600 to-orange-500 text-white py-4 rounded-xl font-bold shadow-lg hover:shadow-xl transition-all mt-2">GİRİŞ YAP</button>
+           </div>
+           <div className="mt-8 text-center"><p className="text-[10px] text-slate-300 font-medium">v4.0 Stable React</p></div>
+        </form>
+      </div>
+    );
+  }
+
+  // --- MAIN UI ---
+  const filteredContainers = containers.filter(c => {
+      if (activeTab === 'sold') return c.status === 'SOLD';
+      if (c.status === 'SOLD') return false; 
+      if (activeTab === 'rentals') return c.status === 'RENTED';
+      if (activeTab === 'gebze') return c.status === 'FREE_GEBZE';
+      if (activeTab === 'catalca') return c.status === 'FREE_CATALCA';
+      return c.name.includes(searchTerm.toUpperCase());
+  }).sort((a,b) => a.name.localeCompare(b.name));
+
+  const totalCount = containers.filter(c => c.status !== 'SOLD').length;
+  const rentedCount = containers.filter(c => c.status === 'RENTED').length;
+  const gebzeCount = containers.filter(c => c.status === 'FREE_GEBZE').length;
+  const catalcaCount = containers.filter(c => c.status === 'FREE_CATALCA').length;
+
+  return (
+    <div className="min-h-screen bg-slate-50 pb-20 font-sans text-slate-800">
+       {/* Header */}
+       <div className="bg-slate-900 text-white p-4 sticky top-0 z-30 flex justify-between items-center shadow-lg border-b border-orange-500">
+          <div className="flex items-center gap-3">
+             <div className="bg-orange-600 p-2 rounded-lg shadow-lg"><Truck className="text-white" size={20}/></div>
+             <div className="hidden sm:block"><h1 className="font-black tracking-tight leading-none text-lg">ÇELİKOR</h1><span className="text-[9px] text-orange-400 font-bold tracking-widest block mt-0.5">OPERASYON YÖNETİMİ</span></div>
+          </div>
+          <div className="flex items-center gap-4">
+             <div className="text-right hidden sm:block">
+               <div className="text-xs font-bold text-white">{appUser?.username}</div>
+               <div className="text-[9px] bg-slate-800 px-2 py-0.5 rounded text-slate-300 inline-block mt-0.5 border border-slate-700">{appUser?.role}</div>
+             </div>
+             <button onClick={() => signOut(auth)} className="p-2 hover:bg-slate-800 text-slate-400 hover:text-white rounded-xl transition-colors"><LogOut size={20}/></button>
+          </div>
+       </div>
+
+       {/* Content */}
+       <main className="max-w-7xl mx-auto p-4 sm:p-6">
+          {/* Tabs */}
+          <div className="flex gap-2 overflow-x-auto mb-6 pb-2 no-scrollbar">
+             {['inventory', 'rentals', 'gebze', 'catalca', 'sold', 'admin'].map(t => (
+               (t !== 'admin' || appUser?.role === 'ADMIN') && 
+               <button key={t} onClick={() => setActiveTab(t)} className={`px-5 py-3 rounded-xl text-xs font-bold uppercase flex items-center gap-2 whitespace-nowrap transition-all duration-200 ${activeTab === t ? 'bg-slate-800 text-white shadow-lg shadow-slate-300 scale-105' : 'bg-white text-slate-500 hover:bg-slate-100 border border-slate-100'}`}>
+                  {t === 'inventory' ? 'ENVANTER' : t === 'rentals' ? 'KİRA TAKİP' : t === 'sold' ? 'SATILANLAR' : t === 'admin' ? 'YÖNETİM' : t + ' DEPO'}
+               </button>
+             ))}
+          </div>
+
+          {activeTab !== 'admin' ? (
+             <div className="space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
+                
+                {activeTab === 'inventory' && (
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+                    <StatCard title="Toplam Stok" count={totalCount} icon={<Box size={20}/>} colorClass="bg-white border-slate-200 text-slate-700"/>
+                    <StatCard title="Kirada" count={rentedCount} icon={<Truck size={20}/>} colorClass="bg-orange-50 border-orange-100 text-orange-800"/>
+                    <StatCard title="Gebze Stok" count={gebzeCount} icon={<Warehouse size={20}/>} colorClass="bg-green-50 border-green-100 text-green-800"/>
+                    <StatCard title="Çatalca Stok" count={catalcaCount} icon={<MapPin size={20}/>} colorClass="bg-teal-50 border-teal-100 text-teal-800"/>
+                  </div>
+                )}
+
+                {/* Search & Add */}
+                <div className="flex flex-col sm:flex-row gap-4 bg-white p-4 rounded-2xl shadow-sm border border-slate-100">
+                   <div className="relative flex-1">
+                      <Search className="absolute left-4 top-3.5 text-slate-400" size={18}/>
+                      <input className="w-full pl-12 pr-4 py-3 bg-slate-50 border-none rounded-xl text-sm font-medium uppercase focus:ring-2 focus:ring-orange-500 outline-none transition-all" placeholder="KONTEYNER NO ARA..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
+                   </div>
+                   {activeTab === 'inventory' && appUser?.permissions.canEditInventory && (
+                      <button onClick={() => setModals({ ...modals, add: true })} className="bg-orange-600 text-white px-6 py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-2 shadow-lg hover:bg-orange-700 transition-all hover:scale-105"><Plus size={18}/> YENİ EKLE</button>
+                   )}
+                </div>
+
+                {/* List */}
+                <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
+                   <table className="w-full text-sm text-left">
+                      <thead className="bg-slate-50 text-xs uppercase text-slate-500 font-bold tracking-wider border-b border-slate-100">
+                         <tr>
+                            <th className="p-5">Konteyner</th>
+                            <th className="p-5 hidden sm:table-cell">Tip / Yıl</th>
+                            <th className="p-5">Durum</th>
+                            {activeTab === 'sold' ? (
+                               <>
+                                <th className="p-5 hidden sm:table-cell">Alış (Tarih/Fiyat)</th>
+                                <th className="p-5 hidden sm:table-cell">Satış (Tarih/Fiyat)</th>
+                               </>
+                            ) : (
+                                <th className="p-5 hidden sm:table-cell">KTF / Acenta</th>
+                            )}
+                            <th className="p-5 text-center">İşlem</th>
+                         </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-50">
+                         {filteredContainers.map(c => (
+                            <tr key={c.id} className="hover:bg-slate-50 transition-colors cursor-pointer group" onClick={() => { setSelectedContainer(c); setModals({ ...modals, detail: true }); }}>
+                               <td className="p-5">
+                                  <div className="font-black text-slate-800 font-mono text-base">{c.name}</div>
+                                  <div className="sm:hidden text-[10px] font-medium text-slate-400 mt-1">{c.type} • {c.color}</div>
+                                  <div className="hidden sm:block text-xs text-slate-400 mt-1 font-medium">{c.color}</div>
+                               </td>
+                               <td className="p-5 hidden sm:table-cell">
+                                  <span className="bg-slate-100 px-2.5 py-1 rounded-lg text-xs font-bold text-slate-600">{c.type}</span>
+                                  <span className="ml-2 text-xs text-slate-400">{c.productionYear}</span>
+                               </td>
+                               <td className="p-5">
+                                  <span className={`px-2.5 py-1 rounded-lg text-[10px] font-black border tracking-wide ${
+                                     c.status === 'RENTED' ? 'bg-orange-50 text-orange-700 border-orange-200' : 
+                                     c.status === 'SOLD' ? 'bg-slate-800 text-white border-slate-800' :
+                                     'bg-green-50 text-green-700 border-green-200'
+                                  }`}>
+                                     {c.status === 'RENTED' ? 'KİRADA' : c.status === 'SOLD' ? 'SATILDI' : 'BOŞTA'}
+                                  </span>
+                                  {c.status === 'RENTED' && <div className="text-[10px] font-bold text-slate-500 mt-1.5 flex items-center gap-1"><Truck size={10}/> {c.locationDetails.broughtBy}</div>}
+                               </td>
+                               {activeTab === 'sold' ? (
+                                  <>
+                                    <td className="p-5 hidden sm:table-cell text-xs">
+                                       <div className="text-slate-400 mb-1">{formatDate(c.purchaseDate)}</div>
+                                       <div className="font-bold bg-slate-50 inline-block px-2 py-0.5 rounded border border-slate-200">{c.purchasePrice} {c.purchaseCurrency}</div>
+                                    </td>
+                                    <td className="p-5 hidden sm:table-cell text-xs">
+                                       <div className="text-slate-400 mb-1">{formatDate(c.saleDate || '')}</div>
+                                       <div className="font-bold text-green-700 bg-green-50 inline-block px-2 py-0.5 rounded border border-green-100">{c.salePrice} {c.saleCurrency}</div>
+                                    </td>
+                                  </>
+                               ) : (
+                                  <td className="p-5 hidden sm:table-cell text-xs">
+                                     <div className={`font-bold mb-1 ${isKTFCritical(c) ? 'text-red-600' : 'text-slate-700'}`}>{c.ktfStatus === 'DATE' ? formatDate(c.ktfDate) : c.ktfStatus}</div>
+                                     <div className="text-slate-400">{c.ktfAgent || '-'}</div>
+                                  </td>
+                               )}
+                               <td className="p-5 text-center" onClick={e => e.stopPropagation()}>
+                                  {c.status !== 'SOLD' && (
+                                    <button onClick={() => { setSelectedContainer(c); setModals({ ...modals, action: true }); }} className="p-2.5 bg-white border border-slate-200 rounded-xl text-slate-400 hover:text-blue-600 hover:border-blue-200 hover:bg-blue-50 transition-all shadow-sm"><ArrowRightLeft size={18}/></button>
+                                  )}
+                               </td>
+                            </tr>
+                         ))}
+                         {filteredContainers.length === 0 && <tr><td colSpan={6} className="p-12 text-center text-slate-400 flex flex-col items-center justify-center"><Box size={48} className="mb-2 opacity-20"/>Kayıt bulunamadı.</td></tr>}
+                      </tbody>
+                   </table>
+                </div>
+             </div>
+          ) : (
+             // ADMIN TAB
+             <div className="bg-white p-8 rounded-2xl shadow-sm border border-slate-100 animate-in fade-in slide-in-from-bottom-4">
+                <div className="flex justify-between items-center mb-8">
+                  <div>
+                     <h2 className="text-2xl font-bold text-slate-800 flex items-center gap-2"><Users className="text-orange-600"/> Kullanıcı Yönetimi</h2>
+                     <p className="text-sm text-slate-500 mt-1">Sistem personellerini yönetin.</p>
+                  </div>
+                  <button onClick={() => setModals({ ...modals, user: true })} className="bg-slate-900 text-white px-5 py-3 rounded-xl text-sm font-bold flex items-center gap-2 shadow-lg hover:bg-slate-800 transition-all"><Plus size={18}/> YENİ KULLANICI</button>
+                </div>
+                <div className="grid gap-3">
+                   {usersList.map((u, i) => (
+                      <div key={i} className="flex justify-between items-center p-4 bg-slate-50 rounded-xl border border-slate-100 hover:border-slate-300 transition-colors">
+                         <div className="flex items-center gap-4">
+                            <div className="w-10 h-10 bg-white rounded-full flex items-center justify-center text-slate-700 font-bold border border-slate-200">{u.username.charAt(0).toUpperCase()}</div>
+                            <div>
+                               <div className="font-bold text-slate-800">{u.username}</div>
+                               <div className="text-xs text-slate-500 font-medium bg-white px-2 py-0.5 rounded border inline-block mt-1">{u.role}</div>
+                            </div>
+                         </div>
+                         <div className="flex items-center gap-4">
+                             <div className="hidden sm:flex gap-2">
+                                {u.permissions.canEditInventory && <span className="text-[10px] bg-green-100 text-green-700 px-2 py-1 rounded font-bold">ENVANTER</span>}
+                                {u.permissions.canEditRentals && <span className="text-[10px] bg-blue-100 text-blue-700 px-2 py-1 rounded font-bold">FİNANS</span>}
+                             </div>
+                             <button className="text-slate-400 hover:text-red-600 p-2 hover:bg-white rounded-lg transition-colors"><Trash2 size={18}/></button>
+                         </div>
+                      </div>
+                   ))}
+                </div>
+             </div>
+          )}
+       </main>
+
+       {/* --- MODALS --- */}
+       
+       {/* ADD MODAL */}
+       {modals.add && (
+          <Modal isOpen={true} onClose={() => setModals({ ...modals, add: false })} title="Yeni Konteyner">
+             <form onSubmit={handleSaveContainer} className="space-y-5">
+                <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Konteyner No</label><input name="name" className="w-full border p-3 rounded-xl uppercase font-mono bg-slate-50 focus:bg-white transition-colors outline-none focus:ring-2 focus:ring-orange-500" placeholder="ABCD1234567" required /></div>
+                <div className="grid grid-cols-2 gap-3">
+                   <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Tip</label><select name="type" className="w-full border p-3 rounded-xl bg-white"><option>40HC</option><option>20DC</option><option>40DC</option><option>45HCPW</option></select></div>
+                   <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Yıl</label><input name="productionYear" className="w-full border p-3 rounded-xl" required /></div>
+                </div>
+                
+                <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-3">
+                   <div className="flex items-center gap-2 text-slate-800 font-bold text-sm"><Wallet size={16}/> Alış Bilgileri</div>
+                   <div className="grid grid-cols-2 gap-3">
+                      <div><label className="text-xs font-bold text-slate-400 block mb-1">Fiyat</label><div className="flex"><input name="purchasePrice" type="number" className="w-full border p-2 rounded-l-lg" /><select name="purchaseCurrency" className="border p-2 rounded-r-lg bg-white"><option>USD</option><option>EUR</option><option>TRY</option></select></div></div>
+                      <div><label className="text-xs font-bold text-slate-400 block mb-1">Tarih</label><input name="purchaseDate" type="date" defaultValue={getToday()} className="w-full border p-2 rounded-lg bg-white" /></div>
+                   </div>
+                   <div><label className="text-xs font-bold text-slate-400 block mb-1">Tedarikçi Firma</label><input name="purchaseSource" className="w-full border p-2 rounded-lg bg-white" /></div>
+                </div>
+                
+                <div className="p-4 rounded-xl border border-slate-200">
+                   <div className="text-xs font-bold text-slate-500 mb-3 uppercase">KTF Durumu</div>
+                   <div className="flex gap-4 mb-3">
+                       <label className="flex items-center gap-2 cursor-pointer"><input type="radio" name="ktfStatus" checked={ktfFormStatus === 'DATE'} onChange={() => setKtfFormStatus('DATE')} className="accent-orange-600"/> <span className="text-sm font-medium">Tarihli</span></label>
+                       <label className="flex items-center gap-2 cursor-pointer"><input type="radio" name="ktfStatus" checked={ktfFormStatus === 'CLOSED'} onChange={() => setKtfFormStatus('CLOSED')} className="accent-orange-600"/> <span className="text-sm font-medium">Kapalı</span></label>
+                       <label className="flex items-center gap-2 cursor-pointer"><input type="radio" name="ktfStatus" checked={ktfFormStatus === 'UNKNOWN'} onChange={() => setKtfFormStatus('UNKNOWN')} className="accent-orange-600"/> <span className="text-sm font-medium">Bilinmiyor</span></label>
+                   </div>
+                   {ktfFormStatus === 'DATE' && <input name="ktfDate" type="date" className="w-full border p-2 rounded-lg mb-3" defaultValue={getToday()} />}
+                   <div className="grid grid-cols-2 gap-3">
+                     <input name="ktfAgent" className="w-full border p-2 rounded-lg text-sm" placeholder="Acenta" />
+                     <input name="ktfRegNo" className="w-full border p-2 rounded-lg text-sm" placeholder="Tescil No" />
+                   </div>
+                </div>
+                
+                <div className="grid grid-cols-2 gap-4">
+                   <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Renk</label><input name="color" className="w-full border p-3 rounded-xl" /></div>
+                   <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Muayene</label><input name="inspectionDate" type="date" className="w-full border p-3 rounded-xl" defaultValue={getToday()} /></div>
+                </div>
+                
+                <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Notlar</label><textarea name="notes" className="w-full border p-3 rounded-xl" rows={2}></textarea></div>
+
+                <button className="w-full bg-orange-600 text-white py-4 rounded-xl font-bold shadow-lg hover:bg-orange-700 transition-all hover:scale-[1.02]">KAYDET</button>
+             </form>
+          </Modal>
+       )}
+
+       {/* ACTION MODAL */}
+       {modals.action && selectedContainer && (
+          <Modal isOpen={true} onClose={() => setModals({ ...modals, action: false })} title="Hızlı İşlem">
+             <div className="text-center font-mono font-black text-2xl mb-6 text-slate-800 tracking-tight">{selectedContainer.name}</div>
+             
+             {/* TABS FOR ACTION */}
+             {selectedContainer.status !== 'RENTED' && (
+               <div className="flex bg-slate-100 p-1 rounded-xl mb-6">
+                  <button onClick={() => setActionTab('RENT')} className={`flex-1 py-3 text-xs font-bold rounded-lg transition-all ${actionTab === 'RENT' ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>KİRALAMA</button>
+                  <button onClick={() => setActionTab('TRANSFER')} className={`flex-1 py-3 text-xs font-bold rounded-lg transition-all ${actionTab === 'TRANSFER' ? 'bg-white text-green-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>TRANSFER</button>
+                  <button onClick={() => setActionTab('SELL')} className={`flex-1 py-3 text-xs font-bold rounded-lg transition-all ${actionTab === 'SELL' ? 'bg-white text-red-600 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}>SATIŞ</button>
+               </div>
+             )}
+
+             {actionTab === 'SELL' && selectedContainer.status !== 'RENTED' ? (
+               <form onSubmit={handleSale} className="space-y-4">
+                  <div className="bg-red-50 p-4 rounded-xl border border-red-100">
+                     <div className="text-red-800 font-bold text-sm flex items-center gap-2 mb-1"><AlertTriangle size={16}/> Dikkat</div>
+                     <p className="text-xs text-red-600">Satış işlemi konteyneri envanterden düşürür.</p>
+                  </div>
+                  <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Alıcı Firma</label><input name="buyer" className="w-full border p-3 rounded-xl" placeholder="Firma Adı" required /></div>
+                  <div className="grid grid-cols-2 gap-4">
+                     <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Satış Fiyatı</label><input name="salePrice" type="number" className="w-full border p-3 rounded-xl" required /></div>
+                     <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Para Birimi</label><select name="saleCurrency" className="w-full border p-3 rounded-xl"><option>USD</option><option>EUR</option><option>TRY</option></select></div>
+                  </div>
+                  <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Satış Tarihi</label><input name="saleDate" type="date" defaultValue={getToday()} className="w-full border p-3 rounded-xl" required /></div>
+                  <button className="w-full bg-red-600 text-white py-4 rounded-xl font-bold shadow-lg hover:bg-red-700 mt-2">SATIŞI ONAYLA</button>
+               </form>
+             ) : (
+               <form onSubmit={handleAction} className="space-y-4">
+                  <input type="hidden" name="actionType" value={selectedContainer.status === 'RENTED' ? 'RETURN' : (actionTab === 'RENT' ? 'RENT_OUT' : 'TRANSFER')} />
+                  
+                  {selectedContainer.status !== 'RENTED' && actionTab === 'RENT' && (
+                    <>
+                      <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Müşteri</label><input name="customer" className="w-full border p-3 rounded-xl" placeholder="Firma Adı" required /></div>
+                      <div className="grid grid-cols-3 gap-3">
+                          <div className="col-span-2"><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Günlük Fiyat</label><div className="flex"><input name="dailyRate" type="number" step="0.01" className="w-full border p-3 rounded-l-xl" required /><select name="currency" className="border p-3 rounded-r-xl bg-slate-50"><option>USD</option><option>EUR</option></select></div></div>
+                          <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">KDV</label><select name="vatRate" className="w-full border p-3 rounded-xl"><option value="20">%20</option><option value="0">%0</option></select></div>
+                      </div>
+                    </>
+                  )}
+
+                  {(selectedContainer.status === 'RENTED' || actionTab === 'TRANSFER') && (
+                    <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Hedef Depo</label><select name="targetDepot" className="w-full border p-3 rounded-xl"><option value="GEBZE">GEBZE DEPO</option><option value="CATALCA">ÇATALCA DEPO</option></select></div>
+                  )}
+
+                  {selectedContainer.status === 'RENTED' && (
+                    <div className="bg-orange-50 p-4 rounded-xl border border-orange-100">
+                       <div className="text-xs font-bold text-orange-800 mb-2 uppercase">Girişte KTF Güncelle</div>
+                       <div className="flex gap-4 mb-2 text-sm">
+                          <label className="flex items-center gap-2"><input type="radio" name="ktfStatus" checked={ktfFormStatus === 'DATE'} onChange={() => setKtfFormStatus('DATE')} className="accent-orange-600"/> Tarihli</label>
+                          <label className="flex items-center gap-2"><input type="radio" name="ktfStatus" checked={ktfFormStatus === 'CLOSED'} onChange={() => setKtfFormStatus('CLOSED')} className="accent-orange-600"/> Kapalı</label>
+                       </div>
+                       {ktfFormStatus === 'DATE' && <input name="ktfDate" type="date" defaultValue={selectedContainer.ktfDate} className="w-full border p-2 rounded-lg bg-white text-sm mb-2" />}
+                       <input name="ktfAgent" defaultValue={selectedContainer.ktfAgent} placeholder="Acenta" className="w-full border p-2 rounded-lg bg-white text-sm" />
+                    </div>
+                  )}
+                  
+                  <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">{selectedContainer.status === 'RENTED' ? 'Dönüş Tarihi' : 'Çıkış Tarihi'}</label><input name="actionDate" type="date" defaultValue={getToday()} className="w-full border p-3 rounded-xl" required /></div>
+                  <button className="w-full bg-slate-900 text-white py-4 rounded-xl font-bold shadow-lg hover:bg-slate-800 mt-2">İŞLEMİ TAMAMLA</button>
+               </form>
+             )}
+          </Modal>
+       )}
+       
+       {/* USER MODAL */}
+       {modals.user && (
+         <Modal isOpen={true} onClose={() => setModals({ ...modals, user: false })} title="Yeni Kullanıcı">
+             <form onSubmit={handleSaveUser} className="space-y-4">
+                <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Kullanıcı Adı</label><input name="username" className="w-full border p-3 rounded-xl" placeholder="kullaniciadi" required /></div>
+                <div><label className="text-xs font-bold text-slate-500 uppercase mb-1 block">Rol</label><select name="role" className="w-full border p-3 rounded-xl"><option value="STAFF">Personel</option><option value="ADMIN">Yönetici</option></select></div>
+                
+                <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
+                   <div className="text-xs font-bold text-slate-500 uppercase mb-3">Erişim Yetkileri</div>
+                   <div className="space-y-3">
+                     <label className="flex items-center gap-3 p-2 bg-white rounded-lg border border-slate-100 cursor-pointer"><input type="checkbox" name="perm_inventory" defaultChecked className="w-4 h-4 accent-orange-600"/> <span className="text-sm font-medium">Envanter Yönetimi</span></label>
+                     <label className="flex items-center gap-3 p-2 bg-white rounded-lg border border-slate-100 cursor-pointer"><input type="checkbox" name="perm_rentals" defaultChecked className="w-4 h-4 accent-orange-600"/> <span className="text-sm font-medium">Kira / Finans İşlemleri</span></label>
+                     <label className="flex items-center gap-3 p-2 bg-white rounded-lg border border-slate-100 cursor-pointer"><input type="checkbox" name="perm_financials" className="w-4 h-4 accent-orange-600"/> <span className="text-sm font-medium">Ciro Görüntüleme</span></label>
+                   </div>
+                </div>
+                
+                <div className="p-3 bg-blue-50 text-blue-700 text-xs rounded-lg">
+                   <strong>Bilgi:</strong> Şifre belirleme işlemi güvenlik nedeniyle sadece Firebase konsolundan yapılabilir. Burada yetki tanımlaması yapıyorsunuz.
+                </div>
+
+                <button className="w-full bg-orange-600 text-white py-3 rounded-xl font-bold shadow hover:bg-orange-700">KAYDET</button>
+             </form>
+         </Modal>
+       )}
+
+       {/* DETAIL MODAL */}
+       {modals.detail && selectedContainer && (
+          <Modal isOpen={true} onClose={() => setModals({ ...modals, detail: false })} title="Detaylar">
+             <div className="space-y-6">
+               <div className="flex justify-between items-start border-b border-slate-100 pb-4">
+                 <div><h2 className="text-2xl font-black font-mono">{selectedContainer.name}</h2>
+                 {appUser?.role === 'ADMIN' && <button onClick={handleDelete} className="text-red-500"><Trash2 size={20}/></button>}
+                 </div>
+                 
+                 <div className="text-right">
+                    <span className={`px-3 py-1.5 rounded-lg text-xs font-black border ${selectedContainer.status === 'RENTED' ? 'bg-orange-100 text-orange-700 border-orange-200' : 'bg-green-100 text-green-700 border-green-200'}`}>{selectedContainer.status}</span>
+                 </div>
+               </div>
+               
+               <div className="grid grid-cols-2 gap-4 text-sm">
+                  <div className="p-3 bg-slate-50 rounded border">
+                     <div className="font-bold mb-1 text-slate-500">Alış Bilgisi</div>
+                     <div>{selectedContainer.purchasePrice} {selectedContainer.purchaseCurrency}</div>
+                     <div className="text-xs text-slate-400">{formatDate(selectedContainer.purchaseDate)}</div>
+                  </div>
+                  <div className="p-3 bg-slate-50 rounded border">
+                     <div className="font-bold mb-1 text-slate-500">Teknik</div>
+                     <div>{selectedContainer.type} - {selectedContainer.productionYear}</div>
+                     <div className="text-xs text-slate-400">{selectedContainer.color}</div>
+                  </div>
+               </div>
+
+               {selectedContainer.status === 'SOLD' && (
+                 <div className="p-3 bg-green-50 rounded border border-green-200 text-green-800">
+                    <div className="font-bold flex items-center gap-2"><CheckCircle size={14}/> SATILDI</div>
+                    <div className="text-sm mt-1">Alıcı: {selectedContainer.soldTo}</div>
+                    <div className="font-mono font-bold">{selectedContainer.salePrice} {selectedContainer.saleCurrency}</div>
+                 </div>
+               )}
+
+               <div className="h-40 overflow-y-auto border rounded p-2 bg-white text-sm">
+                  <div className="font-bold text-xs text-slate-400 mb-2 uppercase">Hareket Geçmişi</div>
+                  {selectedContainer.historyLogs?.slice().reverse().map((l,i) => (
+                     <div key={i} className="mb-2 pb-2 border-b last:border-0">
+                        <div className="font-bold">{l.description}</div>
+                        <div className="text-xs text-slate-400">{formatDate(l.date)} - {l.user}</div>
+                     </div>
+                  ))}
+               </div>
+
+               <div className="flex justify-end gap-2">
+                  {selectedContainer.status !== 'SOLD' && <button onClick={() => { setModals({...modals, detail: false, action: true}); setActionTab('SELL'); }} className="text-red-600 font-bold text-xs px-3 py-2 hover:bg-red-50 rounded">SATIŞ YAP</button>}
+                  {selectedContainer.status !== 'SOLD' && <button onClick={() => { setModals({...modals, detail: false, action: true}); setActionTab('RENT'); }} className="bg-blue-600 text-white font-bold text-xs px-4 py-2 rounded hover:bg-blue-700">İŞLEM YAP</button>}
+               </div>
+             </div>
+          </Modal>
+       )}
+
+    </div>
+  );
+}
+
+function StatCard({ title, count, colorClass, icon }: any) {
+  return (
+    <div className={`p-4 rounded-xl shadow-sm border flex flex-col items-center justify-center text-center transition-all hover:shadow-md ${colorClass}`}>
+      <div className="flex items-center gap-2 mb-2 opacity-90">
+        {icon}
+        <span className="text-xs font-bold uppercase tracking-wider">{title}</span>
+      </div>
+      <span className="text-3xl font-black tracking-tighter">{count}</span>
+    </div>
+  );
+}
